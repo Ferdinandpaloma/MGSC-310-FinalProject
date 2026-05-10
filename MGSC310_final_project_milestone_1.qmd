@@ -1,0 +1,233 @@
+---
+title: "Final Project"
+subtitle: "MGSC 310 - Final Project Milestone 1"
+author: "Jodie Le, Ferdinand Paloma, Andy Huang"
+format:
+  html:
+    df-print: paged
+    number-sections: true
+    toc: true
+    toc-depth: 2
+    code-tools: true
+    code-overflow: wrap
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+  error: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# Load libraries (install packages in the Console, not in the document)
+library(tidyverse)
+
+# Reproducibility
+set.seed(310)
+
+# Printing / numeric display
+options(width = 70)
+options(scipen = 99)
+
+# Chunk defaults (optional, but keeps figures consistent)
+knitr::opts_chunk$set(
+  fig.width  = 5,
+  fig.height = 4,
+  fig.align  = "center"
+  )
+```
+
+# Load data
+```{r}
+vantage <- read.csv("/Users/ferdinand/Documents/Chapman/Junior2sem/Mgsc-310/data/vantage_digital_sessions.csv")
+
+# Quick checks
+glimpse(vantage)
+dim(vantage)
+colSums(is.na(vantage))
+```
+
+# basic data cleaning 
+```{r}
+vantage_clean <- 
+  vantage %>%
+  mutate(
+    Revenue = factor(Revenue),
+    Revenue = fct_recode(Revenue,
+                         "No" = "FALSE",
+                         "Yes" = "TRUE"),
+    Month = factor(Month,
+                   levels = c("Jan","Feb","Mar","Apr","May","June",
+                              "Jul","Aug","Sep","Oct","Nov","Dec")),
+    VisitorType = factor(VisitorType),
+    Weekend = factor(ifelse(Weekend, "Weekend", "Weekday"))
+  )
+
+glimpse(vantage_clean)
+```
+
+# Summary Statistics
+```{r}
+summary(vantage_clean)
+
+table(vantage_clean$Revenue)
+prop.table(table(vantage_clean$Revenue))
+
+table(vantage_clean$VisitorType)
+prop.table(table(vantage_clean$VisitorType))
+```
+
+# Bar Plot
+```{r}
+vantage_clean %>%
+  group_by(VisitorType) %>%
+  summarize(conversion_rate = mean(Revenue == "Yes")) %>%
+  ggplot(aes(x = VisitorType, y = conversion_rate)) +
+  geom_col() +
+  labs(
+    title = "Conversion Rate by Visitor Type", 
+    x = "Visitor Type", 
+    y = "Conversion Rate"
+  ) + 
+  theme_minimal()
+
+# new visitors are more likely to purchase compared to returning customers, which is kind of odd considering 
+# typically returning customers will have higher conversion rates 
+```
+
+# Box Plot 
+```{r}
+ggplot(vantage_clean, aes(x = Revenue, y = PageValues)) +
+  geom_boxplot() +
+  labs(
+    title =  "Page Values by Purchase Outcome", 
+    x = "Purchase Outcome",
+    y = "Page Values"
+  ) +
+  theme_minimal()
+
+# PageValues can be seen as a strong predictor for conversion rate 
+```
+
+# Feature Engineering
+```{r}
+vantage_fe <- vantage_clean %>%
+  mutate(
+    TotalPages = Administrative + Informational + ProductRelated, 
+      # total pages a user visited, measures how active one is 
+    TotalDuration = Administrative_Duration + Informational_Duration + ProductRelated_Duration,
+      # total time spent on a website, measures the amount of time investe  
+    AvgTimePerPage = ifelse(TotalPages == 0, 0, TotalDuration / TotalPages),
+      # average time spent on a website, measures engagement 
+    ProductPageShare = ifelse(TotalPages == 0, 0, ProductRelated / TotalPages)
+      # percentage of page views that were product related, measures the intention for shopping  
+  )
+
+vantage_fe %>% glimpse()
+```
+
+# data training 
+```{r}
+library(rsample)
+set.seed(310)
+vantage_split <- initial_split(vantage_fe, prop=0.8)
+vantage_train <- training(vantage_split)
+vantage_test <- testing(vantage_split)
+```
+# Logistic Model 
+```{r}
+logit1 <- glm(
+  Revenue ~ PageValues + BounceRates + ExitRates + ProductRelated_Duration +
+    TotalPages + TotalDuration + AvgTimePerPage + ProductPageShare +
+    VisitorType + Month + Weekend,
+  data = vantage_train,
+  family = binomial
+)
+
+# Summarize the model
+summary(logit1)
+
+# Odds ratios
+exp(coef(logit1))
+```
+# Predicted Probabilities 
+```{r}
+scores_train <- predict(logit1, newdata = vantage_train, type = "response")
+scores_test  <- predict(logit1, newdata = vantage_test, type = "response")
+
+head(scores_test, n = 10)
+```
+
+# Predictions 
+```{r}
+library(caret)
+results_train <- vantage_train %>%
+  mutate(scores = scores_train)
+
+results_test <- vantage_test %>%
+  mutate(
+    scores = scores_test,
+    predicted_class = ifelse(scores > 0.5, "Yes", "No"),
+    predicted_class = as.factor(predicted_class)
+  )
+
+cm_test <- confusionMatrix(results_test$predicted_class,
+                           results_test$Revenue,
+                           positive = "Yes")
+
+print(cm_test)
+```
+
+
+# ROC for train 
+```{r}
+library(pROC)
+# ROC for the training set
+roc_train <- roc(results_train$Revenue, 
+                 results_train$scores)
+
+print(roc_train)
+
+plot(roc_train,
+     col = "blue",
+     print.auc = TRUE,
+     main = "ROC Curve for the Training",
+     legacy.axes = TRUE,
+     print.thres = "best",
+     auc.polygon = TRUE, 
+     auc.polygon.col = "lightblue")
+
+auc(roc_train)
+```
+
+# ROC for test  
+```{r}
+# ROC for the test set
+roc_test <- roc(results_test$Revenue, 
+                results_test$scores)
+
+print(roc_test)
+
+plot(roc_test,
+     col = "blue",
+     print.auc = TRUE,
+     main = "ROC Curve for the Testing",
+     legacy.axes = TRUE,
+     print.thres = "best",
+     auc.polygon = TRUE, 
+     auc.polygon.col = "lightblue")
+
+auc(roc_test)
+```
+
+# Feature Engineering Plan
+
+
+# Roadblocks / Open Questions
+
+
+

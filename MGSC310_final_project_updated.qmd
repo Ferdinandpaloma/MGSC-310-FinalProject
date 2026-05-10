@@ -1,0 +1,455 @@
+---
+title: "Final Project"
+subtitle: "MGSC 310 - Final Project"
+author: "Jodie Le, Ferdinand Paloma, Andy Huang"
+format:
+  html:
+    df-print: paged
+    number-sections: true
+    toc: true
+    toc-depth: 2
+    code-tools: true
+    code-overflow: wrap
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+  error: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# Load libraries
+library(tidyverse)
+library(rsample)
+library(pROC)
+library(glmnet)
+library(broom)
+library(scales)
+
+# Reproducibility
+set.seed(310)
+
+# Printing / numeric display
+options(width = 70)
+options(scipen = 99)
+
+# Chunk defaults
+knitr::opts_chunk$set(
+  fig.width  = 6,
+  fig.height = 4,
+  fig.align  = "center"
+)
+```
+
+## Business Motivation
+
+Vantage Digital wants to understand which website sessions are most likely to lead to a purchase. This matters because an e-commerce manager could use a prediction model to decide when to offer a discount, trigger a chat message, or provide extra customer support before the customer leaves the website.
+
+The outcome variable is `Revenue`, which tells us whether a session resulted in a purchase. Since this is a Yes/No outcome, this is a classification problem.
+
+A key issue in this project is whether `PageValues` should be used. `PageValues` may contain information that is too close to the purchase outcome, so it could create data leakage. For that reason, we compare models with and without `PageValues`. The model with `PageValues` is treated as an upper-bound benchmark, while the model without `PageValues` is closer to a real-time business model.
+
+## Data Loading
+
+```{r}
+# Use a relative file path so the project can run on another computer.
+vantage <- read.csv("data/vantage_digital_sessions.csv")
+
+glimpse(vantage)
+
+# Check missing values
+sum(is.na(vantage))
+```
+
+## Data Cleaning
+
+```{r}
+vantage_clean <- 
+  vantage %>%
+  mutate(
+    Revenue = factor(Revenue),
+    Revenue = fct_recode(Revenue,
+                         "No" = "FALSE",
+                         "Yes" = "TRUE"),
+    Month = factor(Month,
+                   levels = c("Jan", "Feb", "Mar", "Apr", "May", "June",
+                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")),
+    VisitorType = factor(VisitorType),
+    Weekend = factor(ifelse(Weekend, "Weekend", "Weekday"))
+  )
+
+glimpse(vantage_clean)
+```
+
+## Summary Statistics
+
+```{r}
+summary(vantage_clean)
+
+table(vantage_clean$Revenue)
+table(vantage_clean$VisitorType)
+```
+
+The purchase class is smaller than the non-purchase class, so we should be careful when using a default 0.5 probability cutoff. A model can look accurate by predicting mostly non-purchases, but that may not be useful for identifying customers who are likely to buy.
+
+## Feature Engineering
+
+```{r}
+vantage_fe <- vantage_clean %>%
+  mutate(
+    TotalPages = Administrative + Informational + ProductRelated,
+      # Total number of pages visited during the session.
+    TotalDuration = Administrative_Duration + Informational_Duration + ProductRelated_Duration,
+      # Total time spent on the website during the session.
+    AvgTimePerPage = ifelse(TotalPages == 0, 0, TotalDuration / TotalPages),
+      # Average time spent per page, used as an engagement measure.
+    ProductPageShare = ifelse(TotalPages == 0, 0, ProductRelated / TotalPages)
+      # Share of page views that were product-related, used as a shopping-intent measure.
+  )
+
+glimpse(vantage_fe)
+```
+
+These features help translate raw website activity into business-facing engagement signals. However, some features overlap. For example, `TotalDuration` includes `ProductRelated_Duration`. We do not automatically remove overlapping variables, but we compare models and use lasso to help select among related predictors.
+
+## Exploratory Visualizations
+
+### Conversion Rate by Visitor Type
+
+```{r}
+visitor_conversion <- vantage_fe %>%
+  group_by(VisitorType) %>%
+  summarize(
+    sessions = n(),
+    conversion_rate = mean(Revenue == "Yes"),
+    .groups = "drop"
+  )
+
+ggplot(visitor_conversion, aes(x = VisitorType, y = conversion_rate)) +
+  geom_col() +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    title = "Conversion Rate by Visitor Type",
+    x = "Visitor Type",
+    y = "Conversion Rate"
+  ) +
+  theme_minimal()
+
+visitor_conversion
+```
+
+This plot is useful because the new visitor result is surprising. If new visitors have a higher conversion rate than returning visitors, Vantage Digital may need to think carefully about how it retargets returning customers. Visitor type may be a useful signal, but it should not be interpreted using assumptions alone.
+
+### Conversion Rate by Product Page Share
+
+```{r}
+product_share_conversion <- vantage_fe %>%
+  mutate(
+    ProductShareBin = cut(
+      ProductPageShare,
+      breaks = c(-0.01, 0.25, 0.50, 0.75, 1.00),
+      labels = c("0-25%", "26-50%", "51-75%", "76-100%")
+    )
+  ) %>%
+  group_by(ProductShareBin) %>%
+  summarize(
+    sessions = n(),
+    conversion_rate = mean(Revenue == "Yes"),
+    .groups = "drop"
+  )
+
+ggplot(product_share_conversion, aes(x = ProductShareBin, y = conversion_rate)) +
+  geom_col() +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    title = "Conversion Rate by Product Page Share",
+    x = "Share of Pages That Were Product-Related",
+    y = "Conversion Rate"
+  ) +
+  theme_minimal()
+
+product_share_conversion
+```
+
+This plot connects directly to shopping intent. If sessions with a larger product-page share convert more often, then product-focused browsing can help identify visitors who are closer to purchasing.
+
+### Conversion Rate by Average Time Per Page
+
+```{r}
+time_conversion <- vantage_fe %>%
+  mutate(
+    AvgTimeBin = ntile(AvgTimePerPage, 5),
+    AvgTimeBin = factor(AvgTimeBin,
+                        labels = c("Lowest", "Low", "Middle", "High", "Highest"))
+  ) %>%
+  group_by(AvgTimeBin) %>%
+  summarize(
+    sessions = n(),
+    avg_time_per_page = mean(AvgTimePerPage),
+    conversion_rate = mean(Revenue == "Yes"),
+    .groups = "drop"
+  )
+
+ggplot(time_conversion, aes(x = AvgTimeBin, y = conversion_rate)) +
+  geom_col() +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    title = "Conversion Rate by Average Time Per Page",
+    x = "Average Time Per Page Group",
+    y = "Conversion Rate"
+  ) +
+  theme_minimal()
+
+time_conversion
+```
+
+This plot focuses on engagement. If higher time-per-page groups convert at higher rates, then session depth matters for prediction. If the pattern is flat or inconsistent, then time alone may not be enough to predict purchases.
+
+### Funnel-Style Session Composition
+
+```{r}
+funnel_data <- vantage_fe %>%
+  group_by(Revenue) %>%
+  summarize(
+    Administrative = mean(Administrative),
+    Informational = mean(Informational),
+    ProductRelated = mean(ProductRelated),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    cols = c(Administrative, Informational, ProductRelated),
+    names_to = "PageType",
+    values_to = "AveragePages"
+  )
+
+ggplot(funnel_data, aes(x = PageType, y = AveragePages, fill = Revenue)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Average Session Composition by Purchase Outcome",
+    x = "Page Type",
+    y = "Average Number of Pages",
+    fill = "Revenue"
+  ) +
+  theme_minimal()
+
+funnel_data
+```
+
+This plot compares what converters and non-converters actually do during a session. If converters view more product-related pages on average, that supports the idea that product browsing behavior is a useful real-time signal.
+
+### PageValues and Data Leakage Concern
+
+```{r}
+ggplot(vantage_fe, aes(x = Revenue, y = PageValues)) +
+  geom_boxplot() +
+  labs(
+    title =  "PageValues by Purchase Outcome",
+    x = "Purchase Outcome",
+    y = "PageValues"
+  ) +
+  theme_minimal()
+```
+
+`PageValues` appears strongly related to purchases. This makes it useful for prediction, but it also raises a data leakage concern. If the goal is to predict conversion before the purchase outcome is known, then `PageValues` may not be available at decision time.
+
+## Train/Test Split
+
+```{r}
+# Stratify by Revenue so the train and test sets keep a similar class balance.
+vantage_split <- initial_split(vantage_fe, prop = 0.8, strata = Revenue)
+vantage_train <- training(vantage_split)
+vantage_test <- testing(vantage_split)
+```
+
+## Model 1: Logistic Regression With PageValues
+
+```{r}
+logit_with_pagevalues <- glm(
+  Revenue ~ PageValues + BounceRates + ExitRates + ProductRelated_Duration +
+    TotalPages + TotalDuration + AvgTimePerPage + ProductPageShare +
+    VisitorType + Month + Weekend,
+  data = vantage_train,
+  family = binomial
+)
+
+summary(logit_with_pagevalues)
+```
+
+This model uses `PageValues`, so it is treated as an upper-bound benchmark. It helps show how much predictive power exists when the model can use a very strong purchase-related signal.
+
+## Model 2: Logistic Regression Without PageValues
+
+```{r}
+logit_without_pagevalues <- glm(
+  Revenue ~ BounceRates + ExitRates + ProductRelated_Duration +
+    TotalPages + TotalDuration + AvgTimePerPage + ProductPageShare +
+    VisitorType + Month + Weekend,
+  data = vantage_train,
+  family = binomial
+)
+
+summary(logit_without_pagevalues)
+```
+
+This model is closer to a real-time business model because it removes the variable most likely to create leakage. It answers the question: how well can we predict purchases using session behavior that is more likely to be available before the purchase is complete?
+
+## Model 3: Lasso Logistic Regression Without PageValues
+
+```{r}
+# Lasso helps with overlapping predictors by shrinking some coefficients to zero.
+# PageValues is removed because this model is meant to be closer to real-time prediction.
+x_train <- model.matrix(
+  Revenue ~ BounceRates + ExitRates + ProductRelated_Duration +
+    TotalPages + TotalDuration + AvgTimePerPage + ProductPageShare +
+    VisitorType + Month + Weekend,
+  data = vantage_train
+)[, -1]
+
+y_train <- ifelse(vantage_train$Revenue == "Yes", 1, 0)
+
+x_test <- model.matrix(
+  Revenue ~ BounceRates + ExitRates + ProductRelated_Duration +
+    TotalPages + TotalDuration + AvgTimePerPage + ProductPageShare +
+    VisitorType + Month + Weekend,
+  data = vantage_test
+)[, -1]
+
+lasso_model <- cv.glmnet(
+  x = x_train,
+  y = y_train,
+  family = "binomial",
+  alpha = 1
+)
+
+plot(lasso_model)
+
+coef(lasso_model, s = "lambda.min")
+```
+
+The lasso model is useful because several engagement variables overlap. Instead of manually choosing which related variables to remove, lasso helps identify which predictors still matter after penalization.
+
+## Model Evaluation
+
+```{r}
+# Helper function to evaluate classification models.
+evaluate_model <- function(actual, predicted_prob, cutoff = 0.5, model_name = "Model") {
+  predicted_class <- ifelse(predicted_prob >= cutoff, "Yes", "No")
+  predicted_class <- factor(predicted_class, levels = c("No", "Yes"))
+  actual <- factor(actual, levels = c("No", "Yes"))
+  
+  cm <- table(Predicted = predicted_class, Actual = actual)
+  
+  tn <- cm["No", "No"]
+  tp <- cm["Yes", "Yes"]
+  fn <- cm["No", "Yes"]
+  fp <- cm["Yes", "No"]
+  
+  accuracy <- (tp + tn) / sum(cm)
+  sensitivity <- tp / (tp + fn)
+  specificity <- tn / (tn + fp)
+  auc_value <- as.numeric(auc(roc(actual, predicted_prob, levels = c("No", "Yes"), quiet = TRUE)))
+  
+  tibble(
+    Model = model_name,
+    Cutoff = cutoff,
+    Accuracy = accuracy,
+    Sensitivity = sensitivity,
+    Specificity = specificity,
+    AUC = auc_value
+  )
+}
+
+# Predicted probabilities on the test set
+prob_with_pagevalues <- predict(logit_with_pagevalues, newdata = vantage_test, type = "response")
+prob_without_pagevalues <- predict(logit_without_pagevalues, newdata = vantage_test, type = "response")
+prob_lasso <- as.numeric(predict(lasso_model, newx = x_test, s = "lambda.min", type = "response"))
+
+# Compare models using the default 0.5 cutoff
+model_results_05 <- bind_rows(
+  evaluate_model(vantage_test$Revenue, prob_with_pagevalues, 0.5, "Logistic with PageValues"),
+  evaluate_model(vantage_test$Revenue, prob_without_pagevalues, 0.5, "Logistic without PageValues"),
+  evaluate_model(vantage_test$Revenue, prob_lasso, 0.5, "Lasso without PageValues")
+)
+
+model_results_05
+```
+
+Accuracy, sensitivity, specificity, and AUC give a more complete view of model performance. Sensitivity is especially important because it tells us how well the model identifies actual purchasers. Specificity tells us how well the model identifies non-purchasers.
+
+### Confusion Matrices at 0.5 Cutoff
+
+```{r}
+confusion_with_pagevalues <- table(
+  Predicted = factor(ifelse(prob_with_pagevalues >= 0.5, "Yes", "No"), levels = c("No", "Yes")),
+  Actual = factor(vantage_test$Revenue, levels = c("No", "Yes"))
+)
+
+confusion_without_pagevalues <- table(
+  Predicted = factor(ifelse(prob_without_pagevalues >= 0.5, "Yes", "No"), levels = c("No", "Yes")),
+  Actual = factor(vantage_test$Revenue, levels = c("No", "Yes"))
+)
+
+confusion_lasso <- table(
+  Predicted = factor(ifelse(prob_lasso >= 0.5, "Yes", "No"), levels = c("No", "Yes")),
+  Actual = factor(vantage_test$Revenue, levels = c("No", "Yes"))
+)
+
+confusion_with_pagevalues
+confusion_without_pagevalues
+confusion_lasso
+```
+
+### Cutoff Comparison
+
+```{r}
+cutoff_grid <- seq(0.10, 0.50, by = 0.05)
+
+cutoff_results <- map_dfr(cutoff_grid, function(cut) {
+  bind_rows(
+    evaluate_model(vantage_test$Revenue, prob_with_pagevalues, cut, "Logistic with PageValues"),
+    evaluate_model(vantage_test$Revenue, prob_without_pagevalues, cut, "Logistic without PageValues"),
+    evaluate_model(vantage_test$Revenue, prob_lasso, cut, "Lasso without PageValues")
+  )
+})
+
+cutoff_results %>%
+  arrange(Model, Cutoff)
+```
+
+Because purchases are the smaller class, the default 0.5 cutoff may miss too many true purchasers. A lower cutoff may be more useful in a business setting if the goal is to flag likely buyers for support or promotions. The best cutoff depends on the cost of false positives versus false negatives.
+
+### ROC Curves
+
+```{r}
+roc_with_pagevalues <- roc(vantage_test$Revenue, prob_with_pagevalues, levels = c("No", "Yes"), quiet = TRUE)
+roc_without_pagevalues <- roc(vantage_test$Revenue, prob_without_pagevalues, levels = c("No", "Yes"), quiet = TRUE)
+roc_lasso <- roc(vantage_test$Revenue, prob_lasso, levels = c("No", "Yes"), quiet = TRUE)
+
+plot(roc_with_pagevalues, main = "ROC Curves for Revenue Prediction")
+plot(roc_without_pagevalues, add = TRUE)
+plot(roc_lasso, add = TRUE)
+legend(
+  "bottomright",
+  legend = c("Logistic with PageValues", "Logistic without PageValues", "Lasso without PageValues"),
+  lwd = 2
+)
+```
+
+The ROC curves compare model performance across many possible cutoffs. If the model with `PageValues` performs much better, that supports the idea that `PageValues` adds predictive power but may not be usable for honest real-time prediction.
+
+## Model Comparison and Recommendation
+
+The model with `PageValues` should be interpreted as an upper-bound benchmark because it uses a variable that may include information too close to the final purchase outcome. The model without `PageValues` is more appropriate for real-world use if Vantage Digital wants to act before the customer completes a purchase.
+
+For a business recommendation, Vantage Digital should prioritize the best-performing model that does not rely on leaky variables. That model could be used to flag sessions where a visitor appears likely to convert or needs support. For example, visitors with strong product browsing behavior or meaningful engagement could receive a chat message, discount, or reminder before leaving the site.
+
+## Limitations and Next Steps
+
+There are a few limitations. First, the purchase class is smaller than the non-purchase class, so accuracy alone is not enough. Second, some engagement predictors overlap, which can make interpretation harder. Third, `PageValues` may create leakage if it is not available before the purchase decision.
+
+Next steps could include testing upsampling, comparing more machine learning models, and using A/B testing to see whether model-based interventions actually increase revenue.
